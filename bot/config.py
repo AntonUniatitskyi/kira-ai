@@ -123,3 +123,18 @@ MORNING_FEEDS = {
         "https://www.ixbt.com/export/news.rss",
     ),
 }
+
+
+def _flag(name: str, default: str = "true") -> bool:
+    return os.getenv(name, default).strip().lower() in {"true", "1", "yes", "on"}
+
+
+BUSINESS_SECRETARY_ENABLED = _flag("BUSINESS_SECRETARY_ENABLED")
+BUSINESS_LOG_EDITS_DELETES = _flag("BUSINESS_LOG_EDITS_DELETES")
+BUSINESS_TRIAGE_ENABLED = _flag("BUSINESS_TRIAGE_ENABLED")
+BUSINESS_LOG_OWN_CHANGES = _flag("BUSINESS_LOG_OWN_CHANGES", "false")
+BUSINESS_DEBOUNCE_SECONDS = max(1, int(os.getenv("BUSINESS_DEBOUNCE_SECONDS", "90")))
+BUSINESS_RETENTION_DAYS = max(1, int(os.getenv("BUSINESS_RETENTION_DAYS", "30")))
+BUSINESS_IGNORE_CHAT_IDS = frozenset(
+    int(item) for item in os.getenv("BUSINESS_IGNORE_CHAT_IDS", "").split(",") if item.strip()
+)

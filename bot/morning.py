@@ -323,7 +323,7 @@ async def kira_notes(forecast, schedule, server):
         return fallback
 
 
-def render(now, forecast, schedule, server, notes, news, candidates):
+def render(now, forecast, schedule, server, notes, news, candidates, tasks=()):
     # Строки в blocks передаются как данные, без интерпретации HTML/Markdown.
     top = [
         InputRichBlockSectionHeading(text=notes["hello"], size=2),
@@ -339,6 +339,11 @@ def render(now, forecast, schedule, server, notes, news, candidates):
         InputRichBlockParagraph(text=[RichTextBold(text="КПИ · "), (schedule + " " + notes["kpi"]).strip()]),
         InputRichBlockParagraph(text=(server + "\n" + notes["server"]).strip()),
     ])
+    if tasks:
+        top.append(InputRichBlockSectionHeading(text="Договорённости", size=3))
+        for task in tasks:
+            line = f"{task['sender_name']} · {task['text']} {task['due_hint'] or ''}"
+            top.append(InputRichBlockParagraph(text=clean(line, 110)))
     while True:
         blocks = top.copy()
         sent = []
@@ -363,7 +368,7 @@ def render(now, forecast, schedule, server, notes, news, candidates):
         max(news.values(), key=len).pop()
 
 
-async def deliver(send):
+async def deliver(send, *, include_tasks=True):
     async with _delivery_lock:
         now = datetime.now(ZoneInfo(config.MORNING_TIMEZONE))
         async with aiohttp.ClientSession(
@@ -375,7 +380,13 @@ async def deliver(send):
         notes, news = await asyncio.gather(
             kira_notes(forecast, schedule, server), select_news(candidates),
         )
-        message, sent = render(now, forecast, schedule, server, notes, news, candidates)
+        tasks = []
+        if include_tasks and config.BUSINESS_SECRETARY_ENABLED:
+            try:
+                tasks = await db.active_tasks(4)
+            except Exception as exc:
+                logger.warning("Договорённости недоступны (%s)", type(exc).__name__)
+        message, sent = render(now, forecast, schedule, server, notes, news, candidates, tasks)
         await send(rich_message=message)
         if sent:
             try:

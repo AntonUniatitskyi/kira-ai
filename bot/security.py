@@ -1,18 +1,11 @@
-"""
-Security Gateway.
-
-Единственная задача: пропускать дальше по цепочке обработки только
-сообщения от ALLOWED_USER_ID. Все остальные — молча дропаются,
-без единого ответа (чтобы не спалить сам факт существования бота
-и не тратить лимиты OpenRouter на чужие сообщения).
-"""
+"""Команды и кнопки доступны владельцу. Business-подключения проверяет secretary."""
 import logging
 from typing import Any, Awaitable, Callable, Dict
 
 from aiogram import BaseMiddleware
 from aiogram.types import TelegramObject, Update
 
-from bot.config import ALLOWED_USER_ID
+from bot.config import ALLOWED_USER_ID, BUSINESS_SECRETARY_ENABLED
 
 logger = logging.getLogger("kira.security")
 
@@ -24,6 +17,13 @@ class WhitelistMiddleware(BaseMiddleware):
         event: Update,
         data: Dict[str, Any],
     ) -> Any:
+        # Business-события идут только в secretary, где проверяется владелец подключения.
+        if BUSINESS_SECRETARY_ENABLED and any((
+            event.business_connection, event.business_message, event.edited_business_message,
+            event.deleted_business_messages,
+        )):
+            return await handler(event, data)
+
         user = data.get("event_from_user")
 
         if user is None or user.id != ALLOWED_USER_ID:

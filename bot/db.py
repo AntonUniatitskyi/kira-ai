@@ -109,3 +109,119 @@ async def mark_news_sent(items: list[tuple[str, str]]) -> None:
            VALUES ($1, $2) ON CONFLICT DO NOTHING""",
         items,
     )
+
+
+async def save_connection(connection, can_reply):
+    await _get_pool().execute("""
+        INSERT INTO business_connections
+            (business_connection_id,user_chat_id,owner_id,can_reply,is_enabled)
+        VALUES ($1,$2,$3,$4,$5)
+        ON CONFLICT (business_connection_id) DO UPDATE SET
+            user_chat_id=excluded.user_chat_id, owner_id=excluded.owner_id,
+            can_reply=excluded.can_reply, is_enabled=excluded.is_enabled, updated_at=now()
+    """, connection.id, connection.user_chat_id, connection.user.id, can_reply, connection.is_enabled)
+
+
+async def connection_enabled(cid, owner):
+    return await _get_pool().fetchval("""
+        SELECT is_enabled FROM business_connections WHERE business_connection_id=$1 AND owner_id=$2
+    """, cid, owner)
+
+
+async def record_business(chat, mid, cid, sender, name, direction, media, text, date, edited):
+    async with _get_pool().acquire() as conn, conn.transaction():
+        old = await conn.fetchrow("""
+            SELECT * FROM business_messages WHERE chat_id=$1 AND message_id=$2
+              AND business_connection_id=$3 FOR UPDATE
+        """, chat, mid, cid)
+        await conn.execute("""
+            INSERT INTO business_messages
+                (chat_id,message_id,business_connection_id,sender_id,sender_name,
+                 direction,media_type,text,created_at,edited_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+            ON CONFLICT (chat_id,message_id) DO UPDATE SET
+                text=excluded.text, media_type=excluded.media_type, edited_at=excluded.edited_at
+            WHERE excluded.edited_at IS NOT NULL
+              AND business_messages.business_connection_id=excluded.business_connection_id
+        """, chat, mid, cid, sender, name, direction, media, text, date, edited)
+        return old
+
+
+async def delete_business(chat, cid, ids, when):
+    return await _get_pool().fetch("""
+        WITH removed AS (
+            UPDATE business_messages SET deleted_at=$4
+            WHERE chat_id=$1 AND business_connection_id=$2 AND message_id=ANY($3::bigint[])
+            RETURNING *
+        )
+        SELECT message_id, sender_name, direction, created_at, media_type, text
+        FROM unnest($3::bigint[]) AS ids(message_id) LEFT JOIN removed USING(message_id)
+        ORDER BY created_at NULLS LAST, message_id
+    """, chat, cid, ids, when)
+
+
+async def business_batch(chat, cid, first, last):
+    return await _get_pool().fetch("""
+        SELECT message_id,sender_name,text FROM business_messages
+        WHERE chat_id=$1 AND business_connection_id=$2 AND message_id BETWEEN $3 AND $4
+          AND deleted_at IS NULL AND direction='in' AND text <> ''
+        ORDER BY message_id DESC LIMIT 50
+    """, chat, cid, first, last)
+
+
+async def save_triage(chat, cid, mid, name, tasks, drafts):
+    async with _get_pool().acquire() as conn, conn.transaction():
+        for body, due in tasks:
+            await conn.execute("""
+                INSERT INTO business_tasks(chat_id,sender_name,text,due_hint,source_message_id)
+                VALUES ($1,$2,$3,$4,$5)
+            """, chat, name, body, due, mid)
+        return [await conn.fetchval("""
+            INSERT INTO business_drafts(chat_id,business_connection_id,reply_to_message_id,draft_text)
+            VALUES ($1,$2,$3,$4) RETURNING id
+        """, chat, cid, mid, draft) for draft in drafts]
+
+
+async def pending_draft(draft_id):
+    return await _get_pool().fetchrow(
+        "SELECT * FROM business_drafts WHERE id=$1 AND status='pending'", draft_id
+    )
+
+
+async def close_drafts(row):
+    # Фиксируем закрытие всей группы ДО вызова Telegram, включая случай сетевого таймаута.
+    ids = await _get_pool().fetch("""
+        UPDATE business_drafts SET status='dismissed'
+        WHERE chat_id=$1 AND business_connection_id=$2 AND reply_to_message_id=$3
+          AND status='pending' RETURNING id
+    """, row["chat_id"], row["business_connection_id"], row["reply_to_message_id"])
+    return any(item["id"] == row["id"] for item in ids)
+
+
+async def mark_sent(draft_id):
+    await _get_pool().execute("UPDATE business_drafts SET status='sent' WHERE id=$1", draft_id)
+
+
+async def active_tasks(limit):
+    from bot.config import BUSINESS_IGNORE_CHAT_IDS
+    return await _get_pool().fetch("""
+        SELECT * FROM business_tasks WHERE status='active' AND chat_id <> ALL($1::bigint[])
+        ORDER BY id LIMIT $2
+    """, list(BUSINESS_IGNORE_CHAT_IDS), limit)
+
+
+async def complete_task(task_id):
+    from bot.config import BUSINESS_IGNORE_CHAT_IDS
+    await _get_pool().execute("""
+        UPDATE business_tasks SET status='done' WHERE id=$1 AND chat_id <> ALL($2::bigint[])
+    """, task_id, list(BUSINESS_IGNORE_CHAT_IDS))
+
+
+async def cleanup_business():
+    from bot.config import BUSINESS_RETENTION_DAYS
+    async with _get_pool().acquire() as conn, conn.transaction():
+        for table in ("business_messages", "business_drafts"):
+            await conn.execute(
+                f"DELETE FROM {table} WHERE created_at < now() - make_interval(days => $1)",
+                BUSINESS_RETENTION_DAYS,
+            )

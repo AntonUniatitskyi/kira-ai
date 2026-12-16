@@ -5,7 +5,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import Message, InputRichMessage
 
-from bot import db, morning
+from bot import config, db, morning, secretary
 from bot.jobs import register_morning
 from bot.config import ALLOWED_USER_ID, TG_TOKEN
 from bot.llm import ask_kira, AllProvidersFailed
@@ -31,6 +31,9 @@ dp = Dispatcher()
 # Вешаем whitelist и на сообщения, и на любые другие апдейты (на будущее,
 # если добавишь кнопки/callback'и)
 dp.update.outer_middleware(WhitelistMiddleware())
+if config.BUSINESS_SECRETARY_ENABLED:
+    dp.include_router(secretary.router)
+    dp.message.register(secretary.tasks_command, Command("tasks"), F.chat.id == ALLOWED_USER_ID)
 
 
 @dp.message(Command("morning"))
@@ -42,7 +45,7 @@ async def cmd_morning(message: Message) -> None:
             bot=bot, chat_id=message.chat.id, interval=4,
             message_thread_id=message.message_thread_id if message.is_topic_message else None,
         ):
-            await morning.deliver(message.answer_rich)
+            await morning.deliver(message.answer_rich, include_tasks=message.chat.id == ALLOWED_USER_ID)
     except Exception as exc:
         logger.error("Сбой утренней сводки (%s)", type(exc).__name__)
         error = "Кофе готов, а со сводкой я споткнулась. Попробуем ещё раз чуть позже?"
@@ -128,8 +131,11 @@ async def main() -> None:
     scheduler.start()
     logger.info("Кира проснулась и слушает Telegram (owner_id=%s)...", ALLOWED_USER_ID)
     try:
-        await dp.start_polling(bot, scheduler=scheduler)
+        await dp.start_polling(
+            bot, scheduler=scheduler, allowed_updates=dp.resolve_used_update_types(),
+        )
     finally:
+        await secretary.shutdown()
         await db.close_pool()
 
 

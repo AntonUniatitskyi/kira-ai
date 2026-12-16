@@ -22,6 +22,13 @@ def register_morning(scheduler, bot: Bot) -> None:
     from bot import config
     from bot.morning import deliver
 
+    from bot.db import cleanup_business
+
+    scheduler.add_jobstore(MemoryJobStore(), alias="daily")
+    scheduler.add_job(
+        cleanup_business, "cron", jobstore="daily", id="business_cleanup",
+        hour=4, minute=15, timezone=config.MORNING_TIMEZONE, misfire_grace_time=3600,
+    )
     if not config.MORNING_DIGEST_ENABLED:
         return
 
@@ -35,7 +42,6 @@ def register_morning(scheduler, bot: Bot) -> None:
 
     # Не сериализуем работающий Bot в SQL-хранилище напоминаний.
     hour, minute = map(int, config.MORNING_TIME.split(":"))
-    scheduler.add_jobstore(MemoryJobStore(), alias="daily")
     scheduler.add_job(
         send_daily, "cron", jobstore="daily", id="morning_digest",
         hour=hour, minute=minute, timezone=config.MORNING_TIMEZONE,
