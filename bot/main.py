@@ -10,7 +10,8 @@ from bot.jobs import register_morning
 from bot.config import ALLOWED_USER_ID, TG_TOKEN
 from bot.llm import ask_kira, AllProvidersFailed
 from bot.security import WhitelistMiddleware
-from bot.tools import TOOL_DESCRIPTIONS, build_tools_registry
+from bot.tools import TOOL_DESCRIPTIONS
+from aiogram.utils.chat_action import ChatActionSender
 
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -33,64 +34,28 @@ dp.update.outer_middleware(WhitelistMiddleware())
 
 
 @dp.message(Command("morning"))
+@dp.message(F.text.strip().lower().in_({"утро", "доброе утро"}))
 async def cmd_morning(message: Message) -> None:
-    await morning.deliver(message.answer_rich)
-
-
-@dp.message(F.text.lower().in_({"утро", "доброе утро"}))
-async def handle_morning_routine(message: Message, scheduler: AsyncIOScheduler):
-    user_id = message.from_user.id
-    await message.answer("🌅 Собираю утреннюю сводку, варю кофе...")
-    registry = build_tools_registry(user_id, scheduler)
-    results = await asyncio.gather(
-        registry["get_weather"](),
-        registry["get_kpi_schedule"](),
-        registry["get_system_status"](),
-        return_exceptions=True
-    )
-
-    safe_results = [
-        f"❌ Критический системный сбой: {type(res).__name__}({str(res)})" if isinstance(res, Exception) else res
-        for res in results
-    ]
-
-    raw_data = (
-        f"Данные для сводки:\n\n"
-        f"ПОГОДА:\n{safe_results[0]}\n\n"
-        f"РАСПИСАНИЕ:\n{safe_results[1]}\n\n"
-        f"СЕРВЕР:\n{safe_results[2]}"
-    )
-    prompt = f"Оформи эти сырые данные в бодрое, приветливое утреннее сообщение для меня. {raw_data}"
+    status = await message.answer("🌅 Собираю утреннюю сводку, варю кофе...")
+    try:
+        async with ChatActionSender.typing(
+            bot=bot, chat_id=message.chat.id, interval=4,
+            message_thread_id=message.message_thread_id if message.is_topic_message else None,
+        ):
+            await morning.deliver(message.answer_rich)
+    except Exception as exc:
+        logger.error("Сбой утренней сводки (%s)", type(exc).__name__)
+        error = "Кофе готов, а со сводкой я споткнулась. Попробуем ещё раз чуть позже?"
+        try:
+            await status.edit_text(error)
+        except Exception:
+            await message.answer(error)
+        return
 
     try:
-        reply_text = await ask_kira(
-            history=[],
-            facts={},
-            user_message=prompt,
-            user_id=user_id,
-            scheduler=scheduler,
-            use_tools=False
-        )
-    except AllProvidersFailed:
-        logger.exception("Утренняя сводка: все LLM недоступны")
-        # Не даём "Утру" умереть молча: отправляем сырые данные без оформления
-        await message.answer(
-            "Все мои мозги сейчас недоступны, так что вот сырые данные:\n\n" + raw_data,
-            parse_mode=None,
-        )
-        return
-    except Exception:
-        logger.exception("Утренняя сводка: неожиданная ошибка")
-        await message.answer(
-            "Что-то сломалось при сборке сводки, вот сырые данные:\n\n" + raw_data,
-            parse_mode=None,
-        )
-        return
-
-    await bot.send_rich_message(
-        chat_id=message.chat.id,
-        rich_message=InputRichMessage(markdown=reply_text),
-    )
+        await status.delete()
+    except Exception as exc:
+        logger.warning("Не удалось удалить статус (%s)", type(exc).__name__)
 
 
 @dp.message(Command("clear", "reset"))

@@ -219,7 +219,7 @@ def is_private_ip(ip: str) -> bool:
     ip_obj = ipaddress.ip_address(ip)
     return ip_obj.is_private or ip_obj.is_loopback
 
-async def get_system_status() -> str:
+async def get_system_status(*, compact: bool = False) -> str:
     mem = psutil.virtual_memory()
     ram_total = mem.total / (1024 ** 3)
     ram_used = (mem.total - mem.available) / (1024 ** 3)
@@ -232,6 +232,11 @@ async def get_system_status() -> str:
     uptime_minutes = int((uptime_seconds % 3600) // 60)
 
     uptime_str = f"{uptime_days} дн. {uptime_hours} ч. {uptime_minutes} мин." if uptime_days > 0 else f"{uptime_hours} ч. {uptime_minutes} мин."
+    if compact:
+        return (
+            f"Ubuntu · RAM {ram_used:.1f}/{ram_total:.1f} ГБ · диск {disk_free:.1f} ГБ свободно\n"
+            f"Аптайм {uptime_str}"
+        )
     report = (
         f"Статус Ubuntu сервера:\n"
         f"- RAM: {ram_used:.1f}GB / {ram_total:.1f}GB (Занято: {mem.percent}%)\n"
@@ -433,7 +438,7 @@ def build_tools_registry(user_id: int, scheduler=None) -> dict:
         )
         return f"✅ Напоминание успешно установлено на {run_at}."
 
-    async def get_kpi_schedule() -> str:
+    async def get_kpi_schedule(*, today: datetime | None = None) -> str:
         old_bot_db_path = "/app/kpi_data/bot_data.db"
 
         try:
@@ -490,6 +495,22 @@ def build_tools_registry(user_id: int, scheduler=None) -> dict:
                             filtered_pairs.append(pair)
                         day["pairs"] = filtered_pairs
             ua_weekdays = ["Понеділок", "Вівторок", "Середа", "Четвер", "П'ятниця", "Субота", "Неділя"]
+            if today is not None:
+                week = schedule_data[get_week_type(today)]
+                weekday = ua_weekdays[today.weekday()].casefold()
+                short = ("пн", "вт", "ср", "чт", "пт", "сб", "нд")[today.weekday()]
+                for day in week:
+                    label = day.get("day") or day.get("name") or day.get("dayName") or ""
+                    label = str(label).strip().casefold().replace("’", "'").replace("ʼ", "'")
+                    if label.rstrip(".") not in {weekday, short}:
+                        continue
+                    pairs = day.get("pairs", [])
+                    if not pairs:
+                        return "Сегодня без пар."
+                    first = pairs[0]
+                    start = first.get("time") or first.get("timeStart") or ""
+                    return f"Пар сегодня: {len(pairs)}. Первая — {first['name']} {start}".strip()
+                return "❌ Не нашла день в расписании."
             today_ua = ua_weekdays[datetime.now().weekday()]
             return (
                 f"Группа: {group_name}\n"

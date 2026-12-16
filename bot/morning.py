@@ -1,6 +1,7 @@
 """Утренний дайджест для владельца."""
 import asyncio
 import hashlib
+import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ from aiogram.types import (
 )
 
 from bot import config, db, llm
-from bot.tools import WMO_CODES
+from bot.tools import WMO_CODES, build_tools_registry
 
 logger = logging.getLogger("kira.morning")
 _delivery_lock = asyncio.Lock()
@@ -34,15 +35,29 @@ def article_url(base: str, link: str) -> str:
     parts = urlsplit(urljoin(base, link))
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
         raise ValueError
-    return parts._replace(fragment="").geturl()
+    return normalize_url(parts)
+
+
+def normalize_url(parts) -> str:
+    tracking = {"fbclid", "gclid", "at_medium", "at_campaign"}
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if not k.lower().startswith("utm_") and k.lower() not in tracking]
+    return parts._replace(query=urlencode(query), fragment="").geturl()
 
 
 def fingerprint(url: str) -> str:
     parts = urlsplit(url)
-    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-             if not k.lower().startswith("utm_") and k.lower() not in {"fbclid", "gclid"}]
-    key = parts._replace(query=urlencode(query), path=parts.path.rstrip("/")).geturl()
+    key = normalize_url(parts._replace(path=parts.path.rstrip("/")))
     return hashlib.sha256(key.encode()).hexdigest()
+
+
+def source_name(url: str) -> str:
+    host = urlsplit(url).hostname.removeprefix("www.")
+    return {
+        "bbc.com": "BBC", "bbc.co.uk": "BBC", "theguardian.com": "The Guardian",
+        "aljazeera.com": "Al Jazeera", "techcrunch.com": "TechCrunch",
+        "habr.com": "Habr", "ixbt.com": "iXBT",
+    }.get(host, host[:80])
 
 
 def field(entry, *names: str) -> str:
@@ -80,8 +95,8 @@ def parse_feed(raw: bytes, base: str, now: datetime) -> list[dict]:
             title = clean(field(entry, "title"), 180)
             if title:
                 articles.append({
-                    "title": title, "url": url, "source": urlsplit(url).hostname[:80],
-                    "summary": clean(field(entry, "description", "summary", "content", "encoded"), 320),
+                    "title": title, "url": url, "source": source_name(url),
+                    "summary": clean(field(entry, "description", "summary", "content", "encoded"), 150),
                     "published": published.timestamp(),
                 })
         except (ValueError, OverflowError, TypeError):
@@ -99,7 +114,12 @@ async def fetch_feed(session, url, now):
                     raise ValueError("RSS too large")
             return parse_feed(bytes(data), str(response.url), now)
     except Exception as exc:
-        logger.warning("Лента недоступна (%s)", type(exc).__name__)
+        try:
+            domain = urlsplit(url).hostname
+        except ValueError:
+            domain = None
+        logger.warning("Лента %s недоступна: HTTP %s (%s)", domain,
+                       getattr(exc, "status", "—"), type(exc).__name__)
         return []
 
 
@@ -123,40 +143,11 @@ async def collect(session, now):
                 titles.add(title)
                 candidates.append(article)
                 count += 1
-                if count == 10:
+                if count == max(4, 10 // len(urls)):
                     break
         candidates.sort(key=lambda a: -a["published"])
-        del candidates[40:]
+        del candidates[12:]
     return news
-
-
-async def select_news(news):
-    if not any(news.values()):
-        return news
-    try:
-        answer = await llm.summarize_news(news)
-        selected = {}
-        titles = set()
-        for category, articles in news.items():
-            original = {a["url"]: a for a in articles}
-            items = answer[category]
-            if not isinstance(items, list) or not min(5, len(articles)) <= len(items) <= 7:
-                raise ValueError
-            selected[category] = []
-            for item in items:
-                article = original.pop(item["url"])
-                title = clean(item["title"], 160)
-                summary = clean(item["summary"], 300)
-                if (not title or not summary or title.casefold() in titles
-                        or item["source"] != article["source"]):
-                    raise ValueError
-                titles.add(title.casefold())
-                selected[category].append({**article, "title": title, "summary": summary})
-        return selected
-    except Exception as exc:
-        logger.warning("Использую заголовки RSS (%s)", type(exc).__name__)
-        return {name: [{**a, "summary": ""} for a in articles[:7]]
-                for name, articles in news.items()}
 
 
 def weather_blocks(data):
@@ -205,31 +196,167 @@ async def weather(session):
             return weather_blocks(await response.json())
     except Exception as exc:
         logger.warning("Погода недоступна (%s)", type(exc).__name__)
-        return [InputRichBlockParagraph(text="Прогноз временно недоступен.")]
+        return [InputRichBlockParagraph(text="С погодой пока загадка — прогноз не загрузился.")]
 
 
-def render(now, forecast, news):
-    # В blocks строки сериализуются как данные JSON без разбора HTML/Markdown.
-    # Максимум 3 верхних блока, 2 секции и 14 абзацев.
-    heading = InputRichBlockSectionHeading(
-        text=f"{now:%d.%m.%Y} · {clean(config.WEATHER_LOCATION, 80)}", size=2
+def json_object(raw: str) -> dict:
+    # raw_decode учитывает кавычки и вложенность, останавливается перед хвостом.
+    text = raw.strip().lstrip("\ufeff")
+    text = re.sub(r"^\x60{3}(?:json)?\s*", "", text, flags=re.I)
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("нет JSON-объекта")
+    obj, _ = json.JSONDecoder().raw_decode(text, start)
+    return obj
+
+
+def russian(value: str, limit: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError("ожидалась строка")
+    text = clean(value, limit + 1)
+    cyrillic = len(re.findall("[А-Яа-яЁё]", text))
+    if len(text) > limit or cyrillic < 3 or len(re.findall("[A-Za-z]", text)) > 2 * cyrillic:
+        raise ValueError("нет русского текста или превышена длина")
+    return text
+
+
+def validate_news(raw, news):
+    answer = json_object(raw)
+    selected = {}
+    titles = set()
+    for category, articles in news.items():
+        items = answer.get(category, [] if not articles else None)
+        if not isinstance(items, list) or not min(4, len(articles)) <= len(items) <= 5:
+            raise ValueError(f"{category}: неверное число новостей")
+        selected[category] = []
+        remaining = dict(enumerate(articles))
+        for item in items:
+            if not isinstance(item, dict) or type(item.get("id")) is not int:
+                raise ValueError("нужен числовой id")
+            article = remaining.pop(item["id"], None)
+            title = russian(item.get("title"), 150)
+            summary = russian(item.get("summary"), 200)
+            if not article or title.casefold() in titles:
+                raise ValueError("неизвестный id или повтор новости")
+            titles.add(title.casefold())
+            selected[category].append({**article, "title": title, "summary": summary})
+    return selected
+
+
+async def select_news(news):
+    if not any(news.values()):
+        return news
+    prompt = (
+        'Выбери 4–5 важнейших событий в каждом разделе, без повторов между разделами. '
+        'Если меньше четырёх, возьми все. Сохрани числовые id внутри раздела. '
+        'Переведи все заголовки и описание на естественный русский язык. '
+        'Заголовок до 90 знаков, суть одним предложением до 120 знаков. '
+        'Не выдумывай фактов. Формат {"В мире":[{"id":0,"title":"...","summary":"..."}],"IT":[...]}.'
     )
+    compact = {name: [{"id": i, "title": a["title"], "description": a["summary"]}
+                      for i, a in enumerate(items)] for name, items in news.items()}
+    try:
+        return await llm.morning_json(
+            prompt, compact, lambda raw: validate_news(raw, news), max_tokens=1500,
+        )
+    except Exception as exc:
+        logger.warning("Оставляю только русские материалы RSS (%s)", type(exc).__name__)
+        fallback = {}
+        for category, articles in news.items():
+            fallback[category] = []
+            for article in articles:
+                summary = re.split(r"(?<=[.!?])\s", article["summary"], maxsplit=1)[0]
+                try:
+                    russian(article["title"], 180)
+                    russian(summary, 150)
+                except ValueError:
+                    continue
+                if summary != article["title"]:
+                    if not summary.endswith((".", "!", "?", "…")):
+                        summary = summary.rsplit(" ", 1)[0] + "…" if len(summary) == 150 else summary + "."
+                    fallback[category].append({**article, "summary": summary})
+                if len(fallback[category]) == 5:
+                    break
+        return fallback
+
+
+async def day_details(now):
+    tools = build_tools_registry(config.ALLOWED_USER_ID)
+    schedule, server = await asyncio.gather(
+        tools["get_kpi_schedule"](today=now), tools["get_system_status"](compact=True),
+        return_exceptions=True,
+    )
+    if not isinstance(schedule, str) or schedule.startswith("❌"):
+        schedule = "Не смогла свериться с расписанием КПИ."
+    if not isinstance(server, str):
+        server = "Пока не вижу показатели Ubuntu."
+    return clean(schedule, 150), server
+
+
+async def kira_notes(forecast, schedule, server):
+    fallback = {
+        "hello": "Доброе утро! ☕ Я собрала всё к твоему кофе.",
+        "weather": "Перед выходом загляни в прогноз на вечер." if len(forecast) > 1 else "",
+        "kpi": "Можно спокойно допить кофе ☕" if schedule == "Сегодня без пар." else "",
+        "server": "",
+        "bye": "Начни с одного важного дела. А я рядом 💜",
+    }
+
+    def validate(raw):
+        result = json_object(raw)
+        return {key: russian(result.get(key), 130) for key in fallback}
+
+    prompt = (
+        'Напиши пять коротких реплик от лица Киры по-русски. Верни объект с ключами '
+        'hello (тёплое утреннее приветствие), weather (практичный совет), '
+        'kpi (комментарий к парам), server (комментарий про Ubuntu), bye (напутствие). '
+        'Каждое значение — одна строка до 75 знаков. Факты и цифры уже показаны, '
+        'не повторяй их. Не додумывай отсутствующие данные. Без разметки.'
+    )
+    try:
+        return await llm.morning_json(
+            prompt, {"weather": forecast[0].text, "kpi": schedule, "server": server},
+            validate, max_tokens=420,
+        )
+    except Exception as exc:
+        logger.warning("Использую запасное приветствие (%s)", type(exc).__name__)
+        return fallback
+
+
+def render(now, forecast, schedule, server, notes, news, candidates):
+    # Строки в blocks передаются как данные, без интерпретации HTML/Markdown.
+    top = [
+        InputRichBlockSectionHeading(text=notes["hello"], size=2),
+        InputRichBlockParagraph(text=RichTextBold(
+            text=f"{now:%d.%m.%Y} · {clean(config.WEATHER_LOCATION, 80)}"
+        )),
+        *forecast,
+    ]
+    if notes["weather"]:
+        top.append(InputRichBlockParagraph(text=notes["weather"]))
+    top.extend([
+        InputRichBlockSectionHeading(text="День и система", size=3),
+        InputRichBlockParagraph(text=[RichTextBold(text="КПИ · "), (schedule + " " + notes["kpi"]).strip()]),
+        InputRichBlockParagraph(text=(server + "\n" + notes["server"]).strip()),
+    ])
     while True:
-        blocks = [heading, *forecast]
+        blocks = top.copy()
         sent = []
         for category, items in news.items():
             body = []
             for item in items:
-                text = [RichTextBold(text=item["title"]), "\n"]
-                if item["summary"]:
-                    text.append(item["summary"] + " · ")
-                text.append(RichTextUrl(text=item["source"], url=item["url"]))
-                body.append(InputRichBlockParagraph(text=text))
+                body.append(InputRichBlockParagraph(text=[
+                    RichTextBold(text=item["title"]), "\n" + item["summary"] + " · ",
+                    RichTextUrl(text=item["source"], url=item["url"]),
+                ]))
                 sent.append((fingerprint(item["url"]), category))
+            empty = ("Перевод пока не готов. Оставила новости на следующий раз."
+                     if candidates[category] else "Пока ничего свежего не нашла.")
             blocks.append(InputRichBlockDetails(
-                summary=category, is_open=True,
-                blocks=body or [InputRichBlockParagraph(text="Свежих новостей нет.")],
+                summary=category, is_open=False,
+                blocks=body or [InputRichBlockParagraph(text=empty)],
             ))
+        blocks.append(InputRichBlockParagraph(text=notes["bye"]))
         message = InputRichMessage(blocks=blocks, skip_entity_detection=True)
         if len(message.model_dump_json(exclude_none=True).encode()) <= 32768:
             return message, sent
@@ -242,8 +369,16 @@ async def deliver(send):
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=10), raise_for_status=True,
         ) as session:
-            forecast, news = await asyncio.gather(weather(session), collect(session, now.astimezone(UTC)))
-        message, sent = render(now, forecast, await select_news(news))
+            forecast, candidates, (schedule, server) = await asyncio.gather(
+                weather(session), collect(session, now.astimezone(UTC)), day_details(now),
+            )
+        notes, news = await asyncio.gather(
+            kira_notes(forecast, schedule, server), select_news(candidates),
+        )
+        message, sent = render(now, forecast, schedule, server, notes, news, candidates)
         await send(rich_message=message)
         if sent:
-            await db.mark_news_sent(sent)
+            try:
+                await db.mark_news_sent(sent)
+            except Exception as exc:
+                logger.error("Сводка доставлена, но новости не записаны (%s)", type(exc).__name__)

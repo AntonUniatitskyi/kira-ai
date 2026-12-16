@@ -39,5 +39,5 @@ def register_morning(scheduler, bot: Bot) -> None:
     scheduler.add_job(
         send_daily, "cron", jobstore="daily", id="morning_digest",
         hour=hour, minute=minute, timezone=config.MORNING_TIMEZONE,
-        misfire_grace_time=900,
+        misfire_grace_time=900, coalesce=True, max_instances=1, replace_existing=True,
     )
