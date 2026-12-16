@@ -18,3 +18,9 @@ CREATE TABLE IF NOT EXISTS user_facts (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (user_id, key)
 );
+
+CREATE TABLE IF NOT EXISTS morning_sent_news (
+    url_hash TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

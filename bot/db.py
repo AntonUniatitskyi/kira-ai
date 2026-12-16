@@ -94,3 +94,18 @@ async def get_all_facts(user_id: int) -> dict:
 
     # Генератор словаря элегантно превращает список asyncpg.Record в обычный dict
     return {row["key"]: row["value"] for row in rows}
+
+
+async def sent_news(hashes: list[str]) -> set[str]:
+    rows = await _get_pool().fetch(
+        "SELECT url_hash FROM morning_sent_news WHERE url_hash = ANY($1::text[])", hashes
+    )
+    return {row["url_hash"] for row in rows}
+
+
+async def mark_news_sent(items: list[tuple[str, str]]) -> None:
+    await _get_pool().executemany(
+        """INSERT INTO morning_sent_news (url_hash, category)
+           VALUES ($1, $2) ON CONFLICT DO NOTHING""",
+        items,
+    )

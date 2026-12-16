@@ -16,3 +16,28 @@ async def send_reminder(user_id: int, text: str) -> None:
         logger.error("Ошибка при отправке напоминания: %s", e)
     finally:
         await bot.session.close()
+
+def register_morning(scheduler, bot: Bot) -> None:
+    from apscheduler.jobstores.memory import MemoryJobStore
+    from bot import config
+    from bot.morning import deliver
+
+    if not config.MORNING_DIGEST_ENABLED:
+        return
+
+    async def send_daily() -> None:
+        async def send(rich_message):
+            return await bot.send_rich_message(
+                chat_id=config.ALLOWED_USER_ID, rich_message=rich_message
+            )
+
+        await deliver(send)
+
+    # Не сериализуем работающий Bot в SQL-хранилище напоминаний.
+    hour, minute = map(int, config.MORNING_TIME.split(":"))
+    scheduler.add_jobstore(MemoryJobStore(), alias="daily")
+    scheduler.add_job(
+        send_daily, "cron", jobstore="daily", id="morning_digest",
+        hour=hour, minute=minute, timezone=config.MORNING_TIMEZONE,
+        misfire_grace_time=900,
+    )

@@ -5,7 +5,8 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import Message, InputRichMessage
 
-from bot import db
+from bot import db, morning
+from bot.jobs import register_morning
 from bot.config import ALLOWED_USER_ID, TG_TOKEN
 from bot.llm import ask_kira, AllProvidersFailed
 from bot.security import WhitelistMiddleware
@@ -31,7 +32,12 @@ dp = Dispatcher()
 dp.update.outer_middleware(WhitelistMiddleware())
 
 
-@dp.message(F.text.lower().in_({"утро", "доброе утро", "/morning"}))
+@dp.message(Command("morning"))
+async def cmd_morning(message: Message) -> None:
+    await morning.deliver(message.answer_rich)
+
+
+@dp.message(F.text.lower().in_({"утро", "доброе утро"}))
 async def handle_morning_routine(message: Message, scheduler: AsyncIOScheduler):
     user_id = message.from_user.id
     await message.answer("🌅 Собираю утреннюю сводку, варю кофе...")
@@ -153,6 +159,7 @@ async def main() -> None:
     }
 
     scheduler = AsyncIOScheduler(jobstores=jobstores)
+    register_morning(scheduler, bot)
     scheduler.start()
     logger.info("Кира проснулась и слушает Telegram (owner_id=%s)...", ALLOWED_USER_ID)
     try:

@@ -96,3 +96,30 @@ KNOWN_SUBNETS = {
 }
 
 MAX_TOOL_ITERATIONS = int(os.getenv('MAX_TOOL_ITERATIONS', "5"))
+
+
+def _feeds(name: str, default: str) -> tuple[str, ...]:
+    urls = os.getenv(name) or default
+    return tuple(dict.fromkeys(url.strip() for url in urls.split(",") if url.strip()))
+
+
+MORNING_DIGEST_ENABLED = os.getenv("MORNING_DIGEST_ENABLED", "true").strip().lower() in {
+    "true", "1", "yes", "on",
+}
+MORNING_TIME = os.getenv("MORNING_TIME", "08:00")
+MORNING_TIMEZONE = os.getenv("MORNING_TIMEZONE", "Europe/Kyiv")
+WEATHER_LOCATION = os.getenv("WEATHER_LOCATION", "").strip() or "Бородянка"
+WEATHER_LAT = os.getenv("WEATHER_LAT")
+WEATHER_LON = os.getenv("WEATHER_LON")
+MORNING_FEEDS = {
+    "В мире": _feeds(
+        "MORNING_WORLD_FEEDS",
+        "https://feeds.bbci.co.uk/news/world/rss.xml,https://www.theguardian.com/world/rss,"
+        "https://www.aljazeera.com/xml/rss/all.xml",
+    ),
+    "IT": _feeds(
+        "MORNING_IT_FEEDS",
+        "https://habr.com/ru/rss/news/?fl=ru,https://techcrunch.com/feed/,"
+        "https://www.ixbt.com/export/news.rss",
+    ),
+}
