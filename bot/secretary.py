@@ -110,6 +110,8 @@ async def record(m, edit):
             if config.BUSINESS_TRIAGE_ENABLED and not old:
                 debounce(m.bot, chat, cid, m.message_id, own)
             return
+        if old and old["media_type"] == media and old["text"] == text:
+            return
     if not config.BUSINESS_LOG_EDITS_DELETES or (own and not config.BUSINESS_LOG_OWN_CHANGES):
         return
     before = (content(old["media_type"], old["text"]) if old else
@@ -163,15 +165,53 @@ async def shutdown():
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def mask(text):
-    text = re.sub(r"[A-Za-z0-9_./+=:-]{22,}", "[скрыто]", text)
+_HIDDEN = "[скрыто]"
+_QUERY_SECRET = re.compile(
+    r"(?i)([?&](?:token|access_token|auth|key|api_key|apikey|secret|password|passwd|"
+    r"pwd|code|otp|session|sig|signature)=)[^&#\s]+"
+)
+_CREDENTIAL = re.compile(
+    r"(\b(?:парол(?:ь|я|ем|ю)|токен|password|passwd|pwd|token|secret|bearer|"
+    r"authorization|api[_ -]?(?:key|ключ(?:а|ом|у|е)?)|ключ(?:а|ом|у|е)?[ \t]+"
+    r"(?:api|доступа|пароля)|(?:код|code|otp|pin|пин)(?=[ \t]*[:=]))\b"
+    r"(?:[ \t]*[:=][ \t]*|[ \t]+)(?:bearer[ \t]+)?)"
+    r'(?:"[^"\n]+"|[^\s,;]+)', re.I,
+)
+_OTP_CONTEXT = (
+    r"\b(?:код|смс|sms|otp|pin|пин|пароль|подтвержд\w*|telegram|телеграм\w*|"
+    r"верифиц\w*|верификаци\w*|code)\b"
+)
+_OTP = r"(?<!\w)\d{4,8}(?!\w|\.\d)"
+_GAP = r"[ \t:—=-]*(?:(?:из|для|от|в|is|your)[ \t]+)?"
+
+
+def _mask_plain(text):
+    text = re.sub(r"(?<!\d)\d(?:[ \t-]?\d){12,18}(?!\d)", _HIDDEN, text)
     text = re.sub(
-        r"(?i)(?:парол[ья]|паролем|токен|\bключ|password|passwd|pwd|token|secret|"
-        r"authorization|bearer|api[_ -]?key|otp|\bpin\b|\bкод\b|\bcode\b)\s*[:=]?\s*[^\n]*",
-        "[скрыто]", text,
+        rf"(?i)({_OTP_CONTEXT}{_GAP}){_OTP}", r"\1" + _HIDDEN, text,
     )
-    text = re.sub(r"(?:\d[\s-]*){12,19}|(?:\d[ -]?){4,8}", "[скрыто]", text)
-    return text
+    text = re.sub(
+        rf"(?i){_OTP}(?={_GAP}{_OTP_CONTEXT})", _HIDDEN, text,
+    )
+    text = _CREDENTIAL.sub(r"\1" + _HIDDEN, text)
+    return re.sub(
+        r"(?<![\w-])(?:eyJ[\w-]+\.[\w-]+\.[\w-]+|(?:sk-|ghp_)[\w-]+|"
+        r"(?=[A-Za-z0-9_+!@#$%=-]*[A-Za-z])(?=[A-Za-z0-9_+!@#$%=-]*[0-9_+!@#$%=-])"
+        r"[A-Za-z0-9_+!@#$%=-]{22,})",
+        _HIDDEN, text,
+    )
+
+
+def mask(text):
+    # Обрабатываем ссылки отдельно, чтобы пути и обычные параметры остались без изменений.
+    parts = re.split(r"(https?://[^\s<>]+)", text, flags=re.I)
+    for i, part in enumerate(parts):
+        if i % 2:
+            url, sep, fragment = part.partition("#")
+            parts[i] = _QUERY_SECRET.sub(r"\1" + _HIDDEN, url) + sep + fragment
+        else:
+            parts[i] = _mask_plain(part)
+    return "".join(parts)
 
 
 PROMPT = """Разбери входящие сообщения. Верни JSON:
@@ -191,11 +231,12 @@ def validate(raw):
         return clip(" ".join(value.split()), limit)
 
     priority, reply = obj["priority"], obj["needs_reply"]
-    drafts, tasks = obj["drafts"], obj["commitments"]
+    tasks = obj["commitments"]
+    drafts = obj.get("drafts", []) if reply else []
     if (priority not in ("urgent", "normal", "low", "noise") or type(reply) is not bool
-            or not isinstance(tasks, list) or not isinstance(drafts, list)
-            or len(drafts) not in ((2, 3) if reply else (0,))):
+            or not isinstance(tasks, list) or not isinstance(drafts, list)):
         raise ValueError("некорректный триаж")
+    drafts = [d for d in drafts if isinstance(d, str) and d.strip() and "\x00" not in d][:3]
     items = []
     for item in tasks:
         due = item["due_hint"]
@@ -222,6 +263,8 @@ async def triage(bot, key, first, last):
             if not texts:
                 return
             cleaned = mask("\n".join(texts))[-6000:]
+            if not any(ch.isalnum() for ch in cleaned.replace(_HIDDEN, "")):
+                return
             priority, summary, tasks, drafts = await llm.morning_json(
                 PROMPT, {"messages": cleaned}, validate, max_tokens=850, private=True,
             )
@@ -286,7 +329,9 @@ async def handle_draft(bot, action, number):
     try:
         await bot.send_message(
             chat_id=row["chat_id"], business_connection_id=cid, text=row["draft_text"],
-            reply_parameters=ReplyParameters(message_id=row["reply_to_message_id"]),
+            reply_parameters=ReplyParameters(
+                message_id=row["reply_to_message_id"], allow_sending_without_reply=True,
+            ),
             parse_mode=None, link_preview_options=NO_PREVIEW,
         )
         await db.mark_sent(number)
